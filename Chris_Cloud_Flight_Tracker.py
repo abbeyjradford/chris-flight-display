@@ -119,7 +119,7 @@ def draw_fitted(draw, text, center_x, top, max_width, max_size, min_size=11, tra
     return min_size
 
 
-def make_poster(a, output):
+def make_runway_poster(a, output):
     original = zlib.decompress(base64.b64decode(TEMPLATE_DATA))
     im = Image.open(io.BytesIO(original)).convert('RGB')
     if im.size != (480,800):
@@ -155,6 +155,83 @@ def make_poster(a, output):
     draw_fitted(d,a['model'], 240, 657, 183, 17, 11, 1.3)
     draw_fitted(d,a['airline'], 240, 704, 255, 31, 13, 1.6)
     im.save(str(output), 'PNG')
+
+
+
+TEMPLATES = [
+    '01_Radar_background.png', '02_Jetstream_background.png',
+    '03_Around_the_World_background.png', '04_Departures_background.png',
+    '05_Supersonic_background.png', '06_Window_Seat_background.png',
+]
+
+
+def make_poster(a, output):
+    from PIL.PngImagePlugin import PngInfo
+    output = Path(output)
+    root = Path(__file__).resolve().parent
+    available = ['runway'] + [n for n in TEMPLATES if (root / n).is_file()]
+    previous = 'runway'
+    if output.is_file():
+        try:
+            with Image.open(output) as old:
+                previous = old.info.get('poster_template', 'runway')
+        except OSError:
+            pass
+    index = (available.index(previous) + 1) % len(available) if previous in available else 0
+    name = available[index]
+    if name == 'runway':
+        make_runway_poster(a, output)
+        with Image.open(output) as original:
+            im = original.convert('RGB')
+    else:
+        with Image.open(root / name) as background:
+            im = background.convert('RGB')
+        if im.size != (480, 800):
+            raise ValueError('Unexpected template dimensions: ' + name)
+        d = ImageDraw.Draw(im)
+        cream=(238,233,217); black=(32,32,32); blue=(25,75,155); green=(33,79,59); yellow=(233,185,43)
+        def text(value,x,y,width,size,colour,bold=True):
+            value=str(value).upper()
+            path='/usr/share/fonts/truetype/dejavu/DejaVuSans'+('-Bold' if bold else '')+'.ttf'
+            while size>=10:
+                try: f=ImageFont.truetype(path,size)
+                except OSError: f=choose_font(size)
+                if d.textlength(value,font=f)<=width: break
+                size-=1
+            while value and d.textlength(value,font=f)>width: value=value[:-1]
+            d.text((x,y),value,font=f,fill=colour,anchor='lt')
+        if name.startswith('04'):
+            text(a['airline'],40,46,400,38,black)
+            text(a['callsign'],30,175,420,100,black)
+            text(a['altitude'],30,475,420,75,black)
+            for value,x,y in [(a['model'],40,698),(a['callsign'],280,698),(a['altitude'],40,764),(a['seen_at'],280,764)]:
+                text(value,x,y,180,20,black)
+        else:
+            heading_y=525 if name.startswith('03') else 46
+            heading_colour=cream if name.startswith(('02','06')) else green if name.startswith('03') else black
+            footer_colour=cream if name.startswith('06') else blue if name.startswith('02') else green if name.startswith('03') else black
+            text(a['airline'],40,heading_y,400,38,heading_colour)
+            text(a['model'],40,heading_y+48,400,19,heading_colour,False)
+            # Route data is unavailable; replace the printed route label with aircraft registration.
+            d.rectangle((35,724,235,749),fill=black if name.startswith('06') else cream)
+            text('REGISTRATION',40,729,190,15,footer_colour,False)
+            for value,x,y in [(a['callsign'],40,698),(a['altitude'],280,698),(a.get('registration','UNKNOWN'),40,764),(a['seen_at'],280,764)]:
+                text(value,x,y,180,20,footer_colour)
+    info = PngInfo()
+    info.add_text('poster_template', name)
+    im.save(output, 'PNG', pnginfo=info)
+    print('Poster template: ' + name)
+
+
+def encode_colour(im):
+    # Palette order matches the tested ESP32 firmware, high nibble first.
+    colours=[(32,32,32),(238,233,217),(189,32,38),(233,185,43),(25,75,155),(33,79,59)]
+    from functools import lru_cache
+    @lru_cache(maxsize=65536)
+    def nearest(rgb):
+        return min(range(6),key=lambda i:sum((a-b)**2 for a,b in zip(rgb,colours[i])))
+    indices=bytes(nearest(rgb) for rgb in im.convert('RGB').getdata())
+    return bytes((indices[i]<<4)|indices[i+1] for i in range(0,len(indices),2))
 
 
 def main():
@@ -238,7 +315,7 @@ def main():
     seen_at='{}:{:02d} {}'.format(now.hour % 12 or 12, now.minute, 'AM' if now.hour < 12 else 'PM')
     altitude='UNKNOWN' if winner['altitude_m'] is None else '{:,} FT'.format(round(winner['altitude_m']*3.28084))
     make_poster({'callsign':winner['callsign'],'altitude':altitude,
-                 'seen_at':seen_at,'model':winner['model'],
+                 'seen_at':seen_at,'model':winner['model'],'registration':winner['registration'],
                  'airline':airline_label(winner['operator'],winner['callsign'],winner['registration'])},output)
     print('Selected: {} | {} | {} | {:.2f} km | score {:.1f}'.format(
         winner['callsign'],winner['registration'],winner['model'],winner['distance'],winner['score']))
@@ -247,16 +324,7 @@ def main():
         im = Image.open(str(output)).convert('RGB')
         if im.size != (480, 800):
             raise ValueError('Expected 480x800 poster, got {}'.format(im.size))
-        raw = bytearray()
-        pixels = im.load()
-        for y in range(800):
-            for x0 in range(0, 480, 8):
-                byte = 0
-                for bit in range(8):
-                    r, g, b = pixels[x0 + bit, y]
-                    if r + g + b > 550:
-                        byte |= 1 << (7 - bit)
-                raw.append(byte)
+        raw = encode_colour(im)
         bin_path = output.with_suffix('.bin')
         bin_path.write_bytes(raw)
         print('Created display bitmap: {} ({} bytes)'.format(bin_path, len(raw)))
