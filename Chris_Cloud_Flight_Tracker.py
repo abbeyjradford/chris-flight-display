@@ -217,6 +217,11 @@ def make_poster(a, output):
             text('REGISTRATION',40,729,190,15,footer_colour,False)
             for value,x,y in [(a['callsign'],40,698),(a['altitude'],280,698),(a.get('registration','UNKNOWN'),40,764),(a['seen_at'],280,764)]:
                 text(value,x,y,180,20,footer_colour)
+    # Fit poster to the physical frame mat.
+    fitted = im.resize((416, 693), Image.Resampling.LANCZOS)
+    framed = Image.new('RGB', (480, 800), im.getpixel((0, 0)))
+    framed.paste(fitted, (32, 53))
+    im = framed
     info = PngInfo()
     info.add_text('poster_template', name)
     im.save(output, 'PNG', pnginfo=info)
