@@ -1,7 +1,7 @@
 name: Chris Flight Display
 
 on:
-    workflow_dispatch:
+  workflow_dispatch:
     inputs:
       force_update:
         description: 'Force poster update now'
@@ -30,12 +30,14 @@ jobs:
 
       - name: Check 30-minute poster interval
         id: interval
+        env:
+          FORCE_UPDATE: ${{ inputs.force_update }}
         shell: bash
         run: |
           last=$(git log -1 --format=%ct -- Chris_Flight_Poster.bin)
           now=$(date +%s)
           echo "last_poster=${last:-0}" >> "$GITHUB_OUTPUT"
-                    if [[ "${{ inputs.force_update }}" != "true" && -n "$last" ]] && (( now - last < 1800 )); then
+          if [[ "${FORCE_UPDATE:-false}" != "true" && -n "$last" ]] && (( now - last < 1800 )); then
             echo "poster_due=false" >> "$GITHUB_OUTPUT"
             echo "Poster not due yet; still collecting nearby flights."
           else
@@ -94,5 +96,6 @@ jobs:
             echo "Publish failed. Check workflow logs; no force push attempted."
             exit 1
           fi
+
 
 
