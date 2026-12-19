@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw, ImageFont
 from PIL.PngImagePlugin import PngInfo
 
 LAT, LON = -33.8830, 151.2065
-RADII = (5,)  # Only aircraft within 5 km of Central Station.
+RADII = (5, 10)  # Prefer 5 km; accept flights up to 10 km away.
 TOKEN_URL = "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token"
 STATES_URL = "https://opensky-network.org/api/states/all"
 HEADERS = {"User-Agent": "ChrisFlightPoster/4.0"}
@@ -46,7 +46,7 @@ def distance_km(lat, lon):
     return 12742*math.asin(min(1, math.sqrt(a)))
 
 def states_url():
-    # A bounding box covers the 5 km radius; filter by true distance later.
+    # A bounding box covers the fallback radius; filter by true distance later.
     dy = RADII[-1]/111.0 + .002
     dx = dy/math.cos(math.radians(LAT))
     return STATES_URL + "?" + urllib.parse.urlencode(
@@ -4089,7 +4089,7 @@ def render(a,design,status="live"):
     if a:
         return render_design(i,a["airline"],a["callsign"],a.get("route") or a["model"],a["altitude"],sighting_label(a,status))
     # No real aircraft sighting has yet been saved; never present fictional flight data.
-    return render_design(i,"SYDNEY","WAITING FOR FLIGHT","WITHIN 5 KM","UNKNOWN","NO RECENT SIGHTING")
+    return render_design(i,"SYDNEY","WAITING FOR FLIGHT","WITHIN 10 KM","UNKNOWN","NO RECENT SIGHTING")
 
 def encode_colour(im):
     if im.size!=SIZE: raise ValueError("Incorrect display size")
@@ -4122,41 +4122,101 @@ def save_poster(output,a,design,status):
     print(f"Poster template: {design}")
     print(f"Created {output.name} and {bin_path.name} ({len(bitmap)} bytes); status={status}")
 
+def read_pending(path):
+    """A single best sighting from the current collection window."""
+    try:
+        a = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(a, dict) or not all(k in a for k in
+            ("callsign","airline","altitude","registration","model","observed_at","distance","icao")):
+            return None
+        if not isinstance(a["observed_at"], (int,float)) or not isinstance(a["distance"], (int,float)):
+            return None
+        if not 0 <= a["distance"] <= RADII[-1] or not 0 < a["observed_at"] <= time.time()+60:
+            return None
+        return a
+    except (OSError, ValueError, TypeError):
+        return None
+
+def save_pending(path, a):
+    # Only flight display data, no credentials or exact positions.
+    assert "latitude" not in a and "longitude" not in a
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(a, sort_keys=True, separators=(",", ":"))+"\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+def prefer_sighting(pending, current, last_poster):
+    if current is None:
+        return pending
+    if pending is None or pending["observed_at"] <= last_poster:
+        return current
+    # A close sighting wins over any in the fallback ring during this window.
+    near = lambda a: a["distance"] <= RADII[0]
+    if near(pending) != near(current):
+        return current if near(current) else pending
+    # Within the same radius group, retain the most recently observed flight.
+    return current if current["observed_at"] > pending["observed_at"] else pending
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--demo",action="store_true",help="Render a clearly labelled sample; never contact OpenSky")
     p.add_argument("--output",default=os.environ.get("POSTER_OUTPUT",str(Path.home()/"Downloads"/"Chris_Flight_Poster.png")))
     args=p.parse_args()
     out=Path(args.output)
+    pending_path=out.with_name("Chris_Flight_Pending.json")
     previous_design,cached=read_previous(out)
     design=DESIGNS[(DESIGNS.index(previous_design)+1)%len(DESIGNS)] if previous_design in DESIGNS else DESIGNS[0]
-    print("CHRIS FLIGHT POSTER — 5 KM — ALL ELIGIBLE AIRBORNE FLIGHTS — SIX CANVA DESIGNS")
+    print("CHRIS FLIGHT POSTER — PREFER 5 KM / FALLBACK 10 KM — SIX CANVA DESIGNS")
     if args.demo:
         a=dict(icao="demo",callsign="TGW42",airline="SCOOT",model="BOEING 787-8",
                registration="9V-OFD",altitude="1,250 FT",distance=4.31,
                observed_at=datetime(2026,12,19,2,55,tzinfo=timezone.utc).timestamp())
         save_poster(out,a,design,"demo")
         return
+
+    due=os.environ.get("POSTER_UPDATE_DUE","true").lower()=="true"
+    last_poster=int(os.environ.get("POSTER_LAST_COMMIT","0") or "0")
+    pending=read_pending(pending_path)
+    print("Collecting aircraft now; poster update "+("is due." if due else "is not due yet."))
+    api_failed=False
+    a=None
     try:
         a=select_flight(live_states(),cached)
     except (OSError,ValueError,KeyError,TypeError,RuntimeError) as e:
         print("WARNING: aircraft data unavailable: "+type(e).__name__)
-        if not cached:
-            print("No saved sighting yet; keeping existing screen poster.")
-            raise SystemExit(1)
-        save_poster(out,cached,design,"api_error")
-        return
+        api_failed=True
     if a:
         a["route"]=lookup_route(a)
         a.pop("latitude",None)
         a.pop("longitude",None)
-        print(f"Information line: {a['route'] or a['model']}")
-        save_poster(out,a,design,"live")
-    elif cached:
-        print("No eligible nearby flights; rotating earlier sighting with its original time.")
-        save_poster(out,cached,design,"cached")
+        best=prefer_sighting(pending,a,last_poster)
+        if best != pending:
+            save_pending(pending_path,best)
+            pending=best
+            print(f"Stored sighting: {pending['callsign']} | {pending['distance']:.2f} km")
+        else:
+            print("Retaining preferred sighting from this collection window.")
     else:
-        print("No eligible flights and no stored sighting yet; showing waiting poster.")
+        print("No new eligible aircraft." if not api_failed else "No new aircraft data available.")
+
+    if not due:
+        print("Collection complete; keeping poster unchanged until the 30-minute interval.")
+        if api_failed:
+            raise SystemExit(1)
+        return
+
+    # Use a sighting collected since the last poster publication, even if it
+    # left the area before this run. Otherwise retain the displayed sighting.
+    chosen = pending if pending and (pending["observed_at"] > last_poster or not cached) else cached
+    if chosen:
+        status = "live" if a and chosen == a else ("api_error" if api_failed else "cached")
+        print(f"Poster flight: {chosen['callsign']} | {chosen['distance']:.2f} km | {status}")
+        save_poster(out,chosen,design,status)
+    elif api_failed:
+        print("No saved sighting yet; keeping existing screen poster.")
+        raise SystemExit(1)
+    else:
+        print("No sighting stored yet; displaying the waiting poster.")
         save_poster(out,None,design,"waiting")
 
 if __name__=="__main__":
