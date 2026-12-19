@@ -1,7 +1,12 @@
 name: Chris Flight Display
 
 on:
-  workflow_dispatch:
+    workflow_dispatch:
+    inputs:
+      force_update:
+        description: 'Force poster update now'
+        type: boolean
+        default: false
   schedule:
     - cron: '2,7,12,17,22,27,32,37,42,47,52,57 * * * *'
 
@@ -30,7 +35,7 @@ jobs:
           last=$(git log -1 --format=%ct -- Chris_Flight_Poster.bin)
           now=$(date +%s)
           echo "last_poster=${last:-0}" >> "$GITHUB_OUTPUT"
-          if [[ "${{ github.event_name }}" != "workflow_dispatch" && -n "$last" ]] && (( now - last < 1800 )); then
+                    if [[ "${{ inputs.force_update }}" != "true" && -n "$last" ]] && (( now - last < 1800 )); then
             echo "poster_due=false" >> "$GITHUB_OUTPUT"
             echo "Poster not due yet; still collecting nearby flights."
           else
